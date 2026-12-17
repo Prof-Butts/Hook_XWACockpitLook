@@ -2302,6 +2302,32 @@ int UpdateCameraTransformHook(int* params)
 		int object,
 		int playerIndex)) 0x43F8E0;
 
+	// XWA reads the camera's pitch and yaw into params[4] and params[5] before calling this hook, and
+	// UpdateTrackingData() has just changed them: in the external view it applies the inertia and
+	// the tilt to Camera.Yaw/Pitch, and with the cockpit hidden it updates the mouse look, which XWA
+	// copies into Camera.Yaw/Pitch only on the next frame. Passing the old values drew every frame
+	// with the previous frame's camera, while everything that reads PlayerDataTable later in the
+	// frame (ddraw's clouds, RT shadows) used the new one: those effects trailed the geometry while
+	// the camera moved. So the new values are passed. (Cockpit shown: the mouse look isn't changed
+	// here, and the parameters are already right. The hangar and the gunner turret: unchanged.)
+	{
+		const int playerIndex = *(int*)0x8C1CC8;
+		PlayerDataEntry& pd = PlayerDataTable[playerIndex];
+		if (!*g_playerInHangar && !pd.gunnerTurretActive)
+		{
+			if (pd.Camera.ExternalCamera)
+			{
+				params[4] = pd.Camera.Pitch;
+				params[5] = pd.Camera.Yaw;
+			}
+			else if (!pd.cockpitDisplayed)
+			{
+				params[4] = pd.MousePositionY;
+				params[5] = pd.MousePositionX;
+			}
+		}
+	}
+
 	// Since the headtracking is either applied in CockpitLookHook through MousePosition_X,Y, or through the matrix in DoRotate()
 	// We don't need to apply it here.
 	return UpdateCameraTransform(params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7]);
