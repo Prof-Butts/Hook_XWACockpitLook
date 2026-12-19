@@ -29,11 +29,11 @@
 #include "OgsXWA.h"
 #include "SharedMem.h"
 
-// Unfortunately, applying roll inertia modifies the worldview transform in such a way
-// that roll inertia is "inherited" to the lights, causing shadows to "dance" in VR.
-// Not sure how to keep roll inertia and fix the shadows, so, disabling this feature for now
-//#define APPLY_ROLL_INERTIA 1
-#undef APPLY_ROLL_INERTIA
+// Roll inertia (cockpit_roll_inertia_enabled, on by default): the cockpit's roll inertia rolls
+// XWA's camera around the craft's forward axis. ddraw builds its own camera for the lights and
+// its effects, so it applies the same roll (SharedMemDataCockpitLook::rollInertia); without that,
+// the lights and the RT shadows "danced" against the rolled geometry.
+bool g_bCockpitRollInertiaEnabled = true;
 
 // TrackIR requires an HWND to register, so let's keep track of one.
 HWND g_hWnd = NULL;
@@ -2080,6 +2080,9 @@ void LoadParams() {
 			else if (_stricmp(param, "cockpit_inertia_enabled") == 0) {
 				g_bCockpitInertiaEnabled = (bool)fValue;
 			}
+			else if (_stricmp(param, "cockpit_roll_inertia_enabled") == 0) {
+				g_bCockpitRollInertiaEnabled = (bool)fValue;
+			}
 			else if (_stricmp(param, "cockpit_inertia") == 0) {
 				g_fCockpitInertia = fValue;
 			}
@@ -2302,6 +2305,32 @@ int UpdateCameraTransformHook(int* params)
 		int object,
 		int playerIndex)) 0x43F8E0;
 
+	// XWA reads the camera's pitch and yaw into params[4] and params[5] before calling this hook, and
+	// UpdateTrackingData() has just changed them: in the external view it applies the inertia and
+	// the tilt to Camera.Yaw/Pitch, and with the cockpit hidden it updates the mouse look, which XWA
+	// copies into Camera.Yaw/Pitch only on the next frame. Passing the old values drew every frame
+	// with the previous frame's camera, while everything that reads PlayerDataTable later in the
+	// frame (ddraw's clouds, RT shadows) used the new one: those effects trailed the geometry while
+	// the camera moved. So the new values are passed. (Cockpit shown: the mouse look isn't changed
+	// here, and the parameters are already right. The hangar and the gunner turret: unchanged.)
+	{
+		const int playerIndex = *(int*)0x8C1CC8;
+		PlayerDataEntry& pd = PlayerDataTable[playerIndex];
+		if (!*g_playerInHangar && !pd.gunnerTurretActive)
+		{
+			if (pd.Camera.ExternalCamera)
+			{
+				params[4] = pd.Camera.Pitch;
+				params[5] = pd.Camera.Yaw;
+			}
+			else if (!pd.cockpitDisplayed)
+			{
+				params[4] = pd.MousePositionY;
+				params[5] = pd.MousePositionX;
+			}
+		}
+	}
+
 	// Since the headtracking is either applied in CockpitLookHook through MousePosition_X,Y, or through the matrix in DoRotate()
 	// We don't need to apply it here.
 	return UpdateCameraTransform(params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7]);
@@ -2361,12 +2390,117 @@ int CockpitPositionTransformHook(int* params)
 	return 0;
 }
 
+/*
+ * The roll inertia to apply to XWA's camera this frame (degrees): only with cockpit inertia and
+ * roll inertia on, in the cockpit (not the external view, not the gunner turret), and once the
+ * reticle is set up (or in the hangar). 0 otherwise.
+ */
+static float AppliedRollInertia()
+{
+	const int playerIndex = *(int*)0x8C1CC8;
+	const PlayerDataEntry& pd = PlayerDataTable[playerIndex];
+	if (!g_bCockpitRollInertiaEnabled || !g_bCockpitInertiaEnabled || pd.Camera.ExternalCamera ||
+		pd.gunnerTurretActive || !(g_SharedData->bIsReticleSetup || *g_playerInHangar))
+		return 0.0f;
+	return g_rollInertia;
+}
+
+// XWA's camera rotation (the globals DoRotation() works on), as a Matrix3 in SteamVR's convention
+// (+y up, +x right, -z forward)
+static Matrix3 ReadXwaCameraTransform()
+{
+	return Matrix3(
+		-(float)*g_objectTransformRight_X, -(float)*g_objectTransformRight_Y, -(float)*g_objectTransformRight_Z,
+		(float)*g_objectTransformUp_X, (float)*g_objectTransformUp_Y, (float)*g_objectTransformUp_Z,
+		(float)*g_objectTransformRear_X, (float)*g_objectTransformRear_Y, (float)*g_objectTransformRear_Z
+	);
+}
+
+static void WriteXwaCameraTransform(const Matrix3& m)
+{
+	*g_objectTransformRight_X = -(int)m[0];
+	*g_objectTransformRight_Y = -(int)m[1];
+	*g_objectTransformRight_Z = -(int)m[2];
+	*g_objectTransformUp_X = (int)m[3];
+	*g_objectTransformUp_Y = (int)m[4];
+	*g_objectTransformUp_Z = (int)m[5];
+	*g_objectTransformRear_X = (int)m[6];
+	*g_objectTransformRear_Y = (int)m[7];
+	*g_objectTransformRear_Z = (int)m[8];
+}
+
+// A roll of the given degrees around the forward axis, as a Matrix3
+static Matrix3 RollMatrix3(float degrees)
+{
+	Matrix4 R = Matrix4().rotateZ(degrees);
+	return Matrix3(
+		R[0], R[1], R[2],
+		R[4], R[5], R[6],
+		R[8], R[9], R[10]);
+}
+
+// Rotates the three vectors of an XWA camera transform (its columns: -Right, Up, Rear, in the
+// world) by the given degrees around a world-space axis (Rodrigues)
+static Matrix3 RotateCameraAroundAxis(const Matrix3& m, const float axisIn[3], float degrees)
+{
+	float axis[3] = { axisIn[0], axisIn[1], axisIn[2] };
+	const float len = sqrtf(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+	if (len < 1e-6f || degrees == 0.0f)
+		return m;
+	for (int i = 0; i < 3; i++)
+		axis[i] /= len;
+	const float a = degrees * 3.14159265f / 180.0f;
+	const float c = cosf(a), sn = sinf(a);
+	Matrix3 out = m;
+	for (int col = 0; col < 3; col++)
+	{
+		const float v[3] = { m[col * 3 + 0], m[col * 3 + 1], m[col * 3 + 2] };
+		const float d = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+		const float cr[3] = { axis[1] * v[2] - axis[2] * v[1], axis[2] * v[0] - axis[0] * v[2], axis[0] * v[1] - axis[1] * v[0] };
+		for (int i = 0; i < 3; i++)
+			out[col * 3 + i] = v[i] * c + cr[i] * sn + axis[i] * d * (1.0f - c);
+	}
+	return out;
+}
+
+/*
+ * The roll inertia as a rotation around the craft's forward axis: the camera (after the head's
+ * rotation) turns around the craft's axis, wherever the head looks (the camera's inverse
+ * transform, the roll around the forward axis, then the camera's transform). craft is XWA's
+ * camera transform before the head's rotation (the craft's orientation): its Rear vector is the
+ * axis. The direction of the roll matches craft * RollMatrix3(degrees) (the roll next to the
+ * craft's transform, which ddraw matches when looking straight ahead).
+ */
+static Matrix3 RollAroundCraftAxis(const Matrix3& camera, const Matrix3& craft, float degrees)
+{
+	if (degrees == 0.0f)
+		return camera;
+	const float axis[3] = { craft[6], craft[7], craft[8] };
+	// The direction: the one that reproduces the roll next to the craft's transform
+	const Matrix3 reference = craft * RollMatrix3(degrees);
+	const Matrix3 plus = RotateCameraAroundAxis(craft, axis, degrees);
+	const Matrix3 minus = RotateCameraAroundAxis(craft, axis, -degrees);
+	float dPlus = 0.0f, dMinus = 0.0f;
+	for (int i = 0; i < 9; i++)
+	{
+		dPlus += (plus[i] - reference[i]) * (plus[i] - reference[i]);
+		dMinus += (minus[i] - reference[i]) * (minus[i] - reference[i]);
+	}
+	return RotateCameraAroundAxis(camera, axis, dPlus <= dMinus ? degrees : -degrees);
+}
+
+// The craft's orientation (XWA's camera transform before the head's rotation), saved by
+// DoRotationPitchHook() for DoRotationYawHook(), which rolls the final camera around its axis
+static Matrix3 g_craftCameraTransform;
+
 /* This function will run when the engine tries to apply the Camera.Pitch to the transformation matrix
    used later for 3D rendering.
    TODO: put conditions to support all types of headtracking (matrix or yaw,pitch,roll based like FreePIE and TrackIR)
 */
 int DoRotationPitchHook(int* params)
 {
+	// The roll inertia for this frame (0: none), applied in both paths below
+	const float appliedRoll = AppliedRollInertia();
 	//Matrix3 headTransNoRollInertia;
 
 	//log_debug("DoRotationPitchHook() executed");
@@ -2398,37 +2532,11 @@ int DoRotationPitchHook(int* params)
 			g_headRotation = HmdMatrix34toMatrix3(poseMatrix);
 		}
 
-		// First construct the rotation matrix from current XWA globals
-		// We follow the same convention as SteamVR (+y is up, +x is to the right, -z is forward)
-		Matrix3 xwaCameraTransform = Matrix3(
-			-(float)*g_objectTransformRight_X, -(float)*g_objectTransformRight_Y, -(float)*g_objectTransformRight_Z,
-			(float)*g_objectTransformUp_X, (float)*g_objectTransformUp_Y, (float)*g_objectTransformUp_Z,
-			(float)*g_objectTransformRear_X, (float)*g_objectTransformRear_Y, (float)*g_objectTransformRear_Z
-		);
-
-#ifdef APPLY_ROLL_INERTIA
-		Matrix4 R = Matrix4().rotateZ(g_rollInertia);
-		Matrix3 RZ = Matrix3(
-			R[0], R[1], R[2],
-			R[4], R[5], R[6],
-			R[8], R[9], R[10]);
-		// Apply the rotation matrix from headtracking
-		//headTransNoRollInertia = xwaCameraTransform * g_headRotation;
-		xwaCameraTransform = xwaCameraTransform * RZ * g_headRotation;
-#else
-		xwaCameraTransform *= g_headRotation;
-#endif
-
-		// Rewrite the composed rotation matrix (original+headtracking) into XWA globals
-		* g_objectTransformRight_X = -(int)xwaCameraTransform[0];
-		*g_objectTransformRight_Y = -(int)xwaCameraTransform[1];
-		*g_objectTransformRight_Z = -(int)xwaCameraTransform[2];
-		*g_objectTransformUp_X = (int)xwaCameraTransform[3];
-		*g_objectTransformUp_Y = (int)xwaCameraTransform[4];
-		*g_objectTransformUp_Z = (int)xwaCameraTransform[5];
-		*g_objectTransformRear_X = (int)xwaCameraTransform[6];
-		*g_objectTransformRear_Y = (int)xwaCameraTransform[7];
-		*g_objectTransformRear_Z = (int)xwaCameraTransform[8];
+		// The camera: XWA's (the craft's) * the head's rotation, then the roll inertia around the
+		// craft's forward axis
+		const Matrix3 craftTransform = ReadXwaCameraTransform();
+		const Matrix3 xwaCameraTransform = craftTransform * g_headRotation;
+		WriteXwaCameraTransform(RollAroundCraftAxis(xwaCameraTransform, craftTransform, appliedRoll));
 	}
 	else
 	{
@@ -2438,23 +2546,18 @@ int DoRotationPitchHook(int* params)
 		// but it breaks the reticle, so more work is needed to fix it.
 		if (PlayerDataTable[playerIndex].gunnerTurretActive)
 			PlayerDataTable[playerIndex].MousePositionX = PlayerDataTable[playerIndex].MousePositionY = 0;
-		// Apply the expected Pitch rotation without injecting anything
+		// The craft's orientation, before XWA's pitch and yaw: DoRotationYawHook() rolls the final
+		// camera around its forward axis
+		g_craftCameraTransform = ReadXwaCameraTransform();
+		// Apply the expected Pitch rotation
 		DoRotation(params[0], params[1], params[2], params[3]);
 	}
 
 	g_SharedData->Yaw = g_headYaw;
 	g_SharedData->Pitch = g_headPitch;
-#ifdef APPLY_ROLL_INERTIA
-	g_SharedData->Roll = g_headRoll + g_rollInertia;
-	g_SharedData->rollInertia = g_rollInertia;
-	/*{
-		const float* m = headTransNoRollInertia.get();
-		for (int i = 0; i < 9; i++)
-			g_SharedData->headRotation[i] = m[i] / 32768.0f;
-	}*/
-#else
-	g_SharedData->Roll = g_headRoll;
-#endif
+	g_SharedData->Roll = g_headRoll + appliedRoll;
+	// ddraw applies the same roll to its own camera
+	g_SharedData->rollInertia = appliedRoll;
 
 	return 0;
 }
@@ -2471,6 +2574,10 @@ int DoRotationYawHook(int* params)
 	else {
 		// Apply the expected Yaw rotation
 		DoRotation(params[0], params[1], params[2], params[3]);
+		// Then the roll inertia, around the craft's forward axis (saved in DoRotationPitchHook())
+		const float appliedRoll = AppliedRollInertia();
+		if (appliedRoll != 0.0f)
+			WriteXwaCameraTransform(RollAroundCraftAxis(ReadXwaCameraTransform(), g_craftCameraTransform, appliedRoll));
 	}
 	return 0;
 }

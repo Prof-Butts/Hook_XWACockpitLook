@@ -18,6 +18,11 @@ struct SharedMemDataCockpitLook {
 	int bIsReticleSetup;
 	// XWA units to meters conversion factor. Set by CockpitLook. Used to apply POVOffset
 	float povFactor;
+	// The roll inertia (degrees, around the craft's forward axis) applied to XWA's camera this
+	// frame (cockpit_roll_inertia_enabled), 0 when none. ddraw applies the same roll to the
+	// camera it builds for its effects (lights, clouds, RT shadows). Keep this field last: ddraw
+	// reads the same layout.
+	float rollInertia;
 
 	SharedMemDataCockpitLook() {
 		this->POVOffsetX = 0.0f;
@@ -31,6 +36,7 @@ struct SharedMemDataCockpitLook {
 		this->Z = 0.0f;
 		this->bIsReticleSetup = 0;
 		this->povFactor = 25.0f;
+		this->rollInertia = 0.0f;
 	}
 };
 
