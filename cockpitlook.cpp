@@ -29,11 +29,11 @@
 #include "OgsXWA.h"
 #include "SharedMem.h"
 
-// Roll inertia (cockpit_roll_inertia_enabled, off by default): the cockpit's roll inertia rolls
+// Roll inertia (cockpit_roll_inertia_enabled, on by default): the cockpit's roll inertia rolls
 // XWA's camera around the craft's forward axis. ddraw builds its own camera for the lights and
 // its effects, so it applies the same roll (SharedMemDataCockpitLook::rollInertia); without that,
 // the lights and the RT shadows "danced" against the rolled geometry.
-bool g_bCockpitRollInertiaEnabled = false;
+bool g_bCockpitRollInertiaEnabled = true;
 
 // TrackIR requires an HWND to register, so let's keep track of one.
 HWND g_hWnd = NULL;
