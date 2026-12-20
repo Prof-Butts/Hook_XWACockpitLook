@@ -34,6 +34,11 @@
 // its effects, so it applies the same roll (SharedMemDataCockpitLook::rollInertia); without that,
 // the lights and the RT shadows "danced" against the rolled geometry.
 bool g_bCockpitRollInertiaEnabled = true;
+// cockpit_roll_inertia: how much the cockpit rolls with the craft's roll (like cockpit_inertia, but
+// for the camera's roll only; the telemetry's roll inertia still uses cockpit_inertia)
+float g_fCockpitRollInertia = 0.06f;
+// The camera's roll inertia this frame (degrees), from ComputeInertia()
+float g_fCameraRollInertia = 0.0f;
 
 // TrackIR requires an HWND to register, so let's keep track of one.
 HWND g_hWnd = NULL;
@@ -507,6 +512,7 @@ void ComputeInertia(const Matrix4 &H, Vector4 Rs, Vector4 Fs, float fRawCurSpeed
 	{
 		bFirstFrame = false;
 		*XDisp = *YDisp = *ZDisp = *AccelDisp = 0.0f;
+		g_fCameraRollInertia = 0.0f;
 		//log_debug("Resetting X/Y/ZDisp");
 		// Update the previous heading vectors
 		g_prevRs = Rs;
@@ -537,7 +543,9 @@ void ComputeInertia(const Matrix4 &H, Vector4 Rs, Vector4 Fs, float fRawCurSpeed
 
 	*XDisp = g_fCockpitInertia * diffZ.x;
 	*YDisp = g_fCockpitInertia * diffZ.y;
-	*ZDisp = g_fCockpitInertia * 60.0f * diffX.y; // Roll inertia
+	*ZDisp = g_fCockpitInertia * 60.0f * diffX.y; // Roll inertia (the telemetry's)
+	// The camera's roll inertia: the same, scaled by cockpit_roll_inertia instead
+	g_fCameraRollInertia = g_fCockpitRollInertia * 60.0f * diffX.y;
 	*AccelDisp = -g_fCockpitSpeedInertia * (fCurSpeed - fLastSpeed);
 #if DEBUG_INERTIA == 1
 	inertia.LastSpeed = fLastSpeed;
@@ -547,6 +555,7 @@ void ComputeInertia(const Matrix4 &H, Vector4 Rs, Vector4 Fs, float fRawCurSpeed
 	if (*XDisp < -g_fCockpitMaxInertia) *XDisp = -g_fCockpitMaxInertia; else if (*XDisp > g_fCockpitMaxInertia) *XDisp = g_fCockpitMaxInertia;
 	if (*YDisp < -g_fCockpitMaxInertia) *YDisp = -g_fCockpitMaxInertia; else if (*YDisp > g_fCockpitMaxInertia) *YDisp = g_fCockpitMaxInertia;
 	if (*ZDisp < -MaxAngularInertia)		*ZDisp = -MaxAngularInertia;		else if (*ZDisp > MaxAngularInertia)		*ZDisp = MaxAngularInertia;
+	if (g_fCameraRollInertia < -MaxAngularInertia) g_fCameraRollInertia = -MaxAngularInertia; else if (g_fCameraRollInertia > MaxAngularInertia) g_fCameraRollInertia = MaxAngularInertia;
 	if (*AccelDisp < -g_fCockpitMaxInertia) *AccelDisp = -g_fCockpitMaxInertia; else if (*AccelDisp > g_fCockpitMaxInertia) *AccelDisp = g_fCockpitMaxInertia;
 #if DEBUG_INERTIA == 1
 	inertia.ClampedAccelDisp = *AccelDisp;
@@ -2083,6 +2092,9 @@ void LoadParams() {
 			else if (_stricmp(param, "cockpit_roll_inertia_enabled") == 0) {
 				g_bCockpitRollInertiaEnabled = (bool)fValue;
 			}
+			else if (_stricmp(param, "cockpit_roll_inertia") == 0) {
+				g_fCockpitRollInertia = fValue;
+			}
 			else if (_stricmp(param, "cockpit_inertia") == 0) {
 				g_fCockpitInertia = fValue;
 			}
@@ -2391,7 +2403,7 @@ int CockpitPositionTransformHook(int* params)
 }
 
 /*
- * The roll inertia to apply to XWA's camera this frame (degrees): only with cockpit inertia and
+ * The roll inertia to apply to XWA's camera this frame (degrees, scaled by cockpit_roll_inertia): only with cockpit inertia and
  * roll inertia on, in the cockpit (not the external view, not the gunner turret), and once the
  * reticle is set up (or in the hangar). 0 otherwise.
  */
@@ -2402,7 +2414,7 @@ static float AppliedRollInertia()
 	if (!g_bCockpitRollInertiaEnabled || !g_bCockpitInertiaEnabled || pd.Camera.ExternalCamera ||
 		pd.gunnerTurretActive || !(g_SharedData->bIsReticleSetup || *g_playerInHangar))
 		return 0.0f;
-	return g_rollInertia;
+	return g_fCameraRollInertia;
 }
 
 // XWA's camera rotation (the globals DoRotation() works on), as a Matrix3 in SteamVR's convention
